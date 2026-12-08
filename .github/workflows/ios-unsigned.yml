@@ -1,0 +1,128 @@
+name: iOS Unsigned IPA
+
+# Builds an unsigned (re-signable) iOS .ipa of Agentero on a GitHub-hosted
+# macOS runner and publishes it as a GitHub Release asset. No Apple account,
+# certificate, or provisioning profile is required.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (leave empty to derive from package.json version)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build unsigned IPA
+    runs-on: macos-15
+    timeout-minutes: 150
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ios-unsigned
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: iOS release preflight
+        run: pnpm ios:release:check
+
+      - name: Build unsigned iOS app and IPA
+        env:
+          # macos runners have ~7GB RAM; vite build needs more than the default heap.
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          set -euo pipefail
+          pnpm tauri ios build \
+            --config src-tauri/tauri.ios.conf.json \
+            --target aarch64 \
+            --build-number "$(date +%y%m%d%H%M)" \
+            --no-sign
+
+      - name: Collect or package unsigned IPA
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          IPA="$(find src-tauri/gen/apple -type f -name '*.ipa' | head -n 1 || true)"
+          if [ -n "$IPA" ]; then
+            echo "Using IPA produced by tauri: $IPA"
+            cp "$IPA" out/Agentero-unsigned.ipa
+          else
+            APP="$(find src-tauri/gen/apple -type d -name 'Agentero.app' | head -n 1 || true)"
+            if [ -z "$APP" ]; then
+              echo "::error::No .ipa or .app found under src-tauri/gen/apple"
+              find src-tauri/gen/apple -maxdepth 5 -type d | head -n 80
+              exit 1
+            fi
+            echo "Packaging .app: $APP"
+            rm -rf staging
+            mkdir -p staging/Payload
+            cp -R "$APP" staging/Payload/
+            (cd staging && zip -qry ../out/Agentero-unsigned.ipa Payload)
+          fi
+          unzip -l out/Agentero-unsigned.ipa | head -n 20
+          ls -lh out/Agentero-unsigned.ipa
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Agentero-unsigned-ipa
+          path: out/Agentero-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="${{ inputs.tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="ios-unsigned-v${VERSION}"
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" out/Agentero-unsigned.ipa \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" out/Agentero-unsigned.ipa \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Agentero ${VERSION} unsigned iOS build" \
+              --notes "Unofficial, unsigned iOS build of [Agentero](https://github.com/poco-ai/Agentero) ${VERSION}, built from commit ${{ github.sha }}.
+
+          - Source: MIT licensed, \`poco-ai/Agentero\`
+          - Target: iOS 15+, arm64 (device)
+          - This IPA is **not** signed with an Apple certificate. Install it by re-signing with Sideloadly, AltStore/SideStore, or TrollStore (on supported iOS versions).
+          - No warranty; use at your own risk."
+          fi
